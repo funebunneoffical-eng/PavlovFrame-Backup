@@ -1,204 +1,125 @@
-name: Build Pavlov Frame APK (Fork)
+#!/usr/bin/env bash
+# Build libpavchams.so (mod + "mei mei [private]" ImGui VR menu), repack the APK, align, sign, and
+# install to a connected Quest. Edit the paths below for your machine, then: ./build.sh
+set -e
 
-on:
-  workflow_dispatch:
-    inputs:
-      build_mode:
-        description: "so_only = compile .so libs without external blobs | full_apk = compile + repack + sign APK"
-        required: true
-        default: "so_only"
-        type: choice
-        options:
-          - so_only
-          - full_apk
-      blobs_url:
-        description: "Private URL to zip of external repack.py files (required only for full_apk mode)"
-        required: false
-        default: ""
-      blobs_dir:
-        description: "Optional runner directory containing the external repack.py files"
-        required: false
-        default: ""
+# ---- EDIT THESE ----
+# Auto-pick the newest installed NDK under the SDK (r26/r27/r28 all work); override NDK to pin one.
+SDK_ROOT="${SDK_ROOT:-/c/Users/${USERNAME:-$USER}/AppData/Local/Android/Sdk}"
+NDK="${NDK:-$(ls -d "$SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)}"
+BUILDTOOLS="${BUILDTOOLS:-$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -1)}"
+# signing keystore (generate your own with keytool; the .jks is gitignored, never committed).
+# override via env so no password is committed:  export KS_PASS=... KEYSTORE=... KS_ALIAS=...
+KEYSTORE="${KEYSTORE:-yourkey.jks}"     # your signing keystore
+KS_PASS="${KS_PASS:-changeme}"          # store + key password (set via env)
+KS_ALIAS="${KS_ALIAS:-yourkey}"         # key alias
+IMGUI_TAG="v1.90.9"             # pinned Dear ImGui (backend API in mei_xr.cpp targets this)
+OPENXR_TAG="release-1.1.36"     # Khronos OpenXR-SDK (headers only)
+# --------------------
 
-jobs:
-  build:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout fork
-        uses: actions/checkout@v4
+CLANG="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android29-clang++.cmd"
+CC="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android29-clang.cmd"
+AR="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+OPUS_TAG="v1.5.2"
+echo "using NDK: $NDK"
+echo "using build-tools: $BUILDTOOLS"
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-        with:
-          accept-android-sdk-licenses: true
-          packages: ndk;27.2.12479018 build-tools;35.0.0
+# ---- [0/5] fetch third-party headers/sources (once) ----
+mkdir -p third_party
+if [ ! -d third_party/imgui ]; then
+  echo "[0/5] cloning Dear ImGui $IMGUI_TAG"
+  git clone --depth 1 --branch "$IMGUI_TAG" https://github.com/ocornut/imgui third_party/imgui
+fi
+if [ ! -d third_party/OpenXR-SDK ]; then
+  echo "[0/5] cloning OpenXR-SDK $OPENXR_TAG (headers)"
+  git clone --depth 1 --branch "$OPENXR_TAG" https://github.com/KhronosGroup/OpenXR-SDK third_party/OpenXR-SDK
+fi
+if [ ! -f third_party/stb/stb_image.h ]; then
+  echo "[0/5] fetching stb_image.h (steam-shim pfp decode)"
+  mkdir -p third_party/stb
+  curl -sL -o third_party/stb/stb_image.h https://raw.githubusercontent.com/nothings/stb/master/stb_image.h
+fi
+# libopus — soundboard voice encoder (compiled to a static lib, linked into libpavchams)
+if [ ! -d third_party/opus ]; then
+  echo "[0/5] cloning libopus $OPUS_TAG"
+  git clone --depth 1 --branch "$OPUS_TAG" https://github.com/xiph/opus third_party/opus
+fi
+OPUS=third_party/opus
+if [ ! -f third_party/libopus.a ]; then
+  echo "[0/5] building libopus.a (generic C, no arch intrinsics)"
+  OPUS_INC="-I$OPUS/include -I$OPUS/celt -I$OPUS/silk -I$OPUS/silk/float -I$OPUS/src"
+  OPUS_DEF="-DOPUS_BUILD -DVAR_ARRAYS -DHAVE_STDINT_H -DUSE_ALLOCA"
+  rm -rf third_party/opus_obj && mkdir -p third_party/opus_obj
+  # gather core sources; skip arch dirs, fixed-point (we build float), demos + tests.
+  OPUS_SRCS=$(ls "$OPUS"/src/*.c "$OPUS"/celt/*.c "$OPUS"/silk/*.c "$OPUS"/silk/float/*.c 2>/dev/null \
+    | grep -viE "_demo|opus_compare|repacketizer_demo|trivial_example|mlp_train|/tests/")
+  oi=0
+  for f in $OPUS_SRCS; do
+    "$CC" -O2 -fPIC -std=c11 $OPUS_DEF $OPUS_INC -c "$f" -o "third_party/opus_obj/o$oi.o" || { echo "opus compile failed: $f"; exit 1; }
+    oi=$((oi+1))
+  done
+  "$AR" rcs third_party/libopus.a third_party/opus_obj/*.o
+  echo "[0/5] libopus.a built ($oi objects)"
+fi
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y curl unzip python3 openjdk-17-jdk-headless
+IMGUI=third_party/imgui
+OPENXR_INC=third_party/OpenXR-SDK/include
 
-      - name: Stage and validate external repack.py inputs (full_apk mode only)
-        if: ${{ inputs.build_mode == 'full_apk' }}
-        env:
-          BLOBS_URL: ${{ inputs.blobs_url }}
-          BLOBS_DIR: ${{ inputs.blobs_dir }}
-          BLOBS_TOKEN: ${{ secrets.BLOBS_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -n "$BLOBS_URL" ] && [ -n "$BLOBS_DIR" ]; then
-            echo "Set either blobs_url or blobs_dir, not both." >&2
-            exit 1
-          fi
+INCLUDES="-I. -Imei -I$IMGUI -I$IMGUI/backends -I$OPENXR_INC -I$OPUS/include"
+# -static-libstdc++ bundles libc++ INTO libpavchams.so so the injected lib has no libc++_shared.so
+# runtime dependency (nothing extra to ship in the APK).
+# EXTRA_CXXFLAGS lets you tack on extra compile flags without editing this file.
+CXXFLAGS="-std=c++17 -O2 -fPIC -fvisibility=hidden -static-libstdc++ -DXR_USE_GRAPHICS_API_VULKAN=1 $INCLUDES ${EXTRA_CXXFLAGS:-}"
 
-          required_inputs=(
-            "Pavlov-Shim-signed.apk"
-            "libEOSDK.so"
-            "libsteam_ap2.so"
-            "AndroidManifest.xml"
-            "UECommandLine.txt"
-            "classes_patched.dex"
-            "miniout/classes.dex"
-          )
+SRCS=(
+  pavchams.cpp
+  audioshim.cpp
+  voice_opus.cpp
+  mei/mei_settings.cpp
+  mei/mei_menu.cpp
+  mei/mei_input.cpp
+  mei/mei_xr.cpp
+  "$IMGUI/imgui.cpp"
+  "$IMGUI/imgui_draw.cpp"
+  "$IMGUI/imgui_tables.cpp"
+  "$IMGUI/imgui_widgets.cpp"
+  "$IMGUI/backends/imgui_impl_vulkan.cpp"
+)
 
-          if [ -n "$BLOBS_URL" ]; then
-            archive="$RUNNER_TEMP/pavlov-blobs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zip"
-            trap 'rm -f "$archive"' EXIT
-            if [ -n "$BLOBS_TOKEN" ]; then
-              curl -fsSL -H "Authorization: Bearer $BLOBS_TOKEN" "$BLOBS_URL" -o "$archive"
-            else
-              curl -fsSL "$BLOBS_URL" -o "$archive"
-            fi
-            unzip -o "$archive" -d "$GITHUB_WORKSPACE"
-            rm -f "$archive"
-            trap - EXIT
-          elif [ -n "$BLOBS_DIR" ]; then
-            if [ ! -d "$BLOBS_DIR" ]; then
-              echo "External input directory does not exist: $BLOBS_DIR" >&2
-              exit 1
-            fi
-            for f in "${required_inputs[@]}"; do
-              if [ -f "$BLOBS_DIR/$f" ]; then
-                mkdir -p "$(dirname "$GITHUB_WORKSPACE/$f")"
-                cp "$BLOBS_DIR/$f" "$GITHUB_WORKSPACE/$f"
-              fi
-            done
-          fi
+# audioshim.cpp (the soundboard) is compiled INTO libpavchams.so — libOpenSLES.so is a public system
+# lib so it can't be replaced by APK name; pavchams GOT-hooks slCreateEngine from inside instead.
+echo "[1/5] compiling libpavchams.so (mod + soundboard + mei menu + imgui)"
+"$CLANG" $CXXFLAGS -shared -o libpavchams.so "${SRCS[@]}" third_party/libopus.a -llog -lvulkan -ldl -lm -laaudio
 
-          missing=()
-          for f in "${required_inputs[@]}"; do
-            if [ ! -f "$GITHUB_WORKSPACE/$f" ]; then
-              missing+=("$f")
-            fi
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            printf 'Missing required external inputs for full_apk:\n' >&2
-            printf '  - %s\n' "${missing[@]}" >&2
-            exit 1
-          fi
+# remove any stale standalone soundboard libs from the old name-swap approach so repack won't bundle them.
+rm -f libOpenSLES.so libOpenSLE2.so
 
-      - name: Patch build.sh for Linux runner
-        run: |
-          sed -i \
-            -e "s|windows-x86_64|linux-x86_64|g" \
-            -e "s|aarch64-linux-android29-clang++.cmd|aarch64-linux-android29-clang++|g" \
-            -e "s|aarch64-linux-android29-clang.cmd|aarch64-linux-android29-clang|g" \
-            -e "s|llvm-ar.exe|llvm-ar|g" \
-            -e "s|zipalign.exe|zipalign|g" \
-            -e "s|apksigner.bat|apksigner|g" \
-            -e "s|python repack.py|python3 repack.py|g" \
-            build.sh
-          chmod +x build.sh
+# ---- [1c/5] steam persona shim: steamshim.cpp -> libsteam_api.so (fake name/pfp/SteamID) ----
+# DT_NEEDEDs the real lib (libsteam_ap2.so, already soname-patched) so unfaked symbols forward through.
+if [ -f steamshim.cpp ] && [ -f libsteam_ap2.so ]; then
+  echo "[1c/5] compiling libsteam_api.so (persona shim)"
+  "$CLANG" -std=c++17 -O2 -fPIC -fvisibility=hidden -shared -Wl,-soname,libsteam_api.so \
+    -o libsteam_api.so steamshim.cpp -Ithird_party/stb \
+    -Wl,--no-as-needed ./libsteam_ap2.so -Wl,--as-needed -llog -ldl
+fi
 
-      - name: Compile native libraries (so_only mode)
-        if: ${{ inputs.build_mode == 'so_only' }}
-        run: |
-          export NDK="$ANDROID_HOME/ndk/27.2.12479018"
-          export BUILDTOOLS="$ANDROID_HOME/build-tools/35.0.0"
-          export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$BUILDTOOLS:$PATH"
-          # Run build.sh up to repack.py so libopus.a, libpavchams.so (and libsteam_api.so if libsteam_ap2.so exists) compile cleanly
-          sed -i '/repack.py/,$d' build.sh
-          ./build.sh
-          ls -lh *.so
+echo "[2/5] repacking APK (repack.py)"
+python repack.py
 
-      - name: Generate temporary keystore, compile, repack, align, and sign (full_apk mode)
-        if: ${{ inputs.build_mode == 'full_apk' }}
-        env:
-          SKIP_INSTALL: "1"
-          KEYSTORE_PATH: ${{ vars.KEYSTORE_PATH || secrets.KEYSTORE_PATH }}
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KS_PASS: ${{ secrets.KS_PASS }}
-          KEY_PASS: ${{ secrets.KEY_PASS }}
-          KS_ALIAS: ${{ secrets.KS_ALIAS }}
-          PAVLOV_SRC_APK: Pavlov-Shim-signed.apk
-        run: |
-          set -euo pipefail
-          temporary_keystore=0
-          KEYSTORE=""
-          trap 'if [ "$temporary_keystore" -eq 1 ]; then rm -f "$KEYSTORE"; fi' EXIT
+echo "[3/5] zipalign + sign"
+rm -f Pavlov-EOS-aligned.apk Pavlov-EOS-signed.apk
+"$BUILDTOOLS/zipalign.exe" -f -p 4 Pavlov-EOS-unsigned.apk Pavlov-EOS-aligned.apk
+"$BUILDTOOLS/apksigner.bat" sign --ks "$KEYSTORE" --ks-pass "pass:$KS_PASS" \
+  --key-pass "pass:$KS_PASS" --ks-key-alias "$KS_ALIAS" \
+  --out Pavlov-EOS-signed.apk Pavlov-EOS-aligned.apk
 
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PATH" ]; then
-            echo "Set either KEYSTORE_BASE64 or KEYSTORE_PATH, not both." >&2
-            exit 1
-          elif [ -n "$KEYSTORE_BASE64" ]; then
-            KEYSTORE="$RUNNER_TEMP/provided-release.jks"
-            temporary_keystore=1
-            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
-          elif [ -n "$KEYSTORE_PATH" ]; then
-            KEYSTORE="$KEYSTORE_PATH"
-          else
-            KEYSTORE="$GITHUB_WORKSPACE/temp-release.jks"
-            temporary_keystore=1
-            KS_PASS="${KS_PASS:-$(openssl rand -hex 24)}"
-            KS_ALIAS="${KS_ALIAS:-pavlovkey}"
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE" \
-              -storetype JKS \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -alias "$KS_ALIAS" \
-              -storepass "$KS_PASS" \
-              -keypass "${KEY_PASS:-$KS_PASS}" \
-              -dname "CN=PavlovFrame, OU=CI, O=Local, L=Local, S=Local, C=US"
-          fi
+if [ -z "${SKIP_INSTALL:-}" ]; then
+  echo "[4/5] installing"
+  adb install -r Pavlov-EOS-signed.apk
+else
+  echo "[4/5] skipping install (SKIP_INSTALL set) — signed APK is Pavlov-EOS-signed.apk"
+fi
 
-          if [ ! -f "$KEYSTORE" ]; then
-            echo "Configured keystore does not exist: $KEYSTORE" >&2
-            exit 1
-          fi
-          if [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ]; then
-            echo "Set KS_PASS and KS_ALIAS secrets when using a provided keystore." >&2
-            exit 1
-          fi
-          KEY_PASS="${KEY_PASS:-$KS_PASS}"
-
-          export NDK="$ANDROID_HOME/ndk/27.2.12479018"
-          export BUILDTOOLS="$ANDROID_HOME/build-tools/35.0.0"
-          export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$BUILDTOOLS:$PATH"
-          export KEYSTORE KS_PASS KEY_PASS KS_ALIAS
-          sed -i '/echo "\[3\/5\] zipalign + sign"/,$d' build.sh
-          ./build.sh
-
-          "$BUILDTOOLS/zipalign" -f -p 4 Pavlov-EOS-unsigned.apk Pavlov-EOS-aligned.apk
-          "$BUILDTOOLS/apksigner" sign \
-            --ks "$KEYSTORE" \
-            --ks-pass "pass:$KS_PASS" \
-            --key-pass "pass:$KEY_PASS" \
-            --ks-key-alias "$KS_ALIAS" \
-            --out Pavlov-EOS-signed.apk \
-            Pavlov-EOS-aligned.apk
-          "$BUILDTOOLS/zipalign" -c -p 4 Pavlov-EOS-signed.apk
-          "$BUILDTOOLS/apksigner" verify Pavlov-EOS-signed.apk
-
-      - name: Upload compiled .so libraries (so_only mode)
-        if: ${{ inputs.build_mode == 'so_only' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: pavlov-frame-so-libs
-          path: "*.so"
-
-      - name: Upload signed APK (full_apk mode)
-        if: ${{ inputs.build_mode == 'full_apk' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: pavlov-frame-signed-apk
-          path: Pavlov-EOS-signed.apk
+echo "[5/5] done."
+echo "In-headset: point a controller UP (~55 deg) for ~0.6 s to open 'mei mei [private]'."
+echo "Aim the ray at a control and hold still ~0.7 s to click (dwell). Settings persist to mei.cfg."
