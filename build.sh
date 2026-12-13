@@ -3,11 +3,55 @@
 # install to a connected Quest. Edit the paths below for your machine, then: ./build.sh
 set -e
 
-# ---- EDIT THESE ----
-# Auto-pick the newest installed NDK under the SDK (r26/r27/r28 all work); override NDK to pin one.
-SDK_ROOT="${SDK_ROOT:-/c/Users/${USERNAME:-$USER}/AppData/Local/Android/Sdk}"
-NDK="${NDK:-$(ls -d "$SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)}"
-BUILDTOOLS="${BUILDTOOLS:-$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -1)}"
+# ---- SDK paths ----
+SDK_ROOT="${SDK_ROOT:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}}"
+NDK="${NDK:-${ANDROID_NDK_ROOT:-}}"
+if [ -z "$NDK" ] && [ -n "$SDK_ROOT" ]; then
+  NDK="$(ls -d "$SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)"
+fi
+BUILDTOOLS="${BUILDTOOLS:-}"
+if [ -z "$BUILDTOOLS" ] && [ -n "$SDK_ROOT" ]; then
+  BUILDTOOLS="$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -1)"
+fi
+if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+  echo "Android NDK not found; set NDK or ANDROID_NDK_ROOT to an installed NDK directory" >&2
+  exit 1
+fi
+if [ -z "$BUILDTOOLS" ] || [ ! -d "$BUILDTOOLS" ]; then
+  echo "Android build-tools not found; set BUILDTOOLS to an installed build-tools directory" >&2
+  exit 1
+fi
+
+case "$(uname -s)" in
+  Linux*)
+    NDK_HOST_TAG="linux-x86_64"
+    CLANG_SUFFIX=""
+    LLVM_AR_SUFFIX=""
+    BUILDTOOL_SUFFIX=""
+    APKSIGNER_SUFFIX=""
+    ;;
+  Darwin*)
+    case "$(uname -m)" in
+      arm64) NDK_HOST_TAG="darwin-arm64" ;;
+      *) NDK_HOST_TAG="darwin-x86_64" ;;
+    esac
+    CLANG_SUFFIX=""
+    LLVM_AR_SUFFIX=""
+    BUILDTOOL_SUFFIX=""
+    APKSIGNER_SUFFIX=""
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    NDK_HOST_TAG="windows-x86_64"
+    CLANG_SUFFIX=".cmd"
+    LLVM_AR_SUFFIX=".exe"
+    BUILDTOOL_SUFFIX=".exe"
+    APKSIGNER_SUFFIX=".bat"
+    ;;
+  *)
+    echo "Unsupported build host: $(uname -s)" >&2
+    exit 1
+    ;;
+esac
 # signing keystore (generate your own with keytool; the .jks is gitignored, never committed).
 # override via env so no password is committed:  export KS_PASS=... KEYSTORE=... KS_ALIAS=...
 KEYSTORE="${KEYSTORE:-yourkey.jks}"     # your signing keystore
@@ -17,9 +61,17 @@ IMGUI_TAG="v1.90.9"             # pinned Dear ImGui (backend API in mei_xr.cpp t
 OPENXR_TAG="release-1.1.36"     # Khronos OpenXR-SDK (headers only)
 # --------------------
 
-CLANG="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android29-clang++.cmd"
-CC="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android29-clang.cmd"
-AR="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+CLANG="$NDK/toolchains/llvm/prebuilt/$NDK_HOST_TAG/bin/aarch64-linux-android29-clang++$CLANG_SUFFIX"
+CC="$NDK/toolchains/llvm/prebuilt/$NDK_HOST_TAG/bin/aarch64-linux-android29-clang$CLANG_SUFFIX"
+AR="$NDK/toolchains/llvm/prebuilt/$NDK_HOST_TAG/bin/llvm-ar$LLVM_AR_SUFFIX"
+ZIPALIGN="$BUILDTOOLS/zipalign$BUILDTOOL_SUFFIX"
+APKSIGNER="$BUILDTOOLS/apksigner$APKSIGNER_SUFFIX"
+for tool in "$CLANG" "$CC" "$AR"; do
+  if [ ! -f "$tool" ]; then
+    echo "Android NDK tool not found: $tool" >&2
+    exit 1
+  fi
+done
 OPUS_TAG="v1.5.2"
 echo "using NDK: $NDK"
 echo "using build-tools: $BUILDTOOLS"
@@ -103,13 +155,18 @@ if [ -f steamshim.cpp ] && [ -f libsteam_ap2.so ]; then
     -Wl,--no-as-needed ./libsteam_ap2.so -Wl,--as-needed -llog -ldl
 fi
 
+if [ "${SO_ONLY:-0}" = "1" ]; then
+  echo "SO_ONLY set; skipping APK repack, signing, and installation."
+  exit 0
+fi
+
 echo "[2/5] repacking APK (repack.py)"
 python repack.py
 
 echo "[3/5] zipalign + sign"
 rm -f Pavlov-EOS-aligned.apk Pavlov-EOS-signed.apk
-"$BUILDTOOLS/zipalign.exe" -f -p 4 Pavlov-EOS-unsigned.apk Pavlov-EOS-aligned.apk
-"$BUILDTOOLS/apksigner.bat" sign --ks "$KEYSTORE" --ks-pass "pass:$KS_PASS" \
+"$ZIPALIGN" -f -p 4 Pavlov-EOS-unsigned.apk Pavlov-EOS-aligned.apk
+"$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass "pass:$KS_PASS" \
   --key-pass "pass:$KS_PASS" --ks-key-alias "$KS_ALIAS" \
   --out Pavlov-EOS-signed.apk Pavlov-EOS-aligned.apk
 
