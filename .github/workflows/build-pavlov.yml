@@ -3,8 +3,16 @@ name: Build Pavlov Frame APK (Fork)
 on:
   workflow_dispatch:
     inputs:
+      build_mode:
+        description: "so_only = compile .so libs without external blobs | full_apk = compile + repack + sign APK"
+        required: true
+        default: "so_only"
+        type: choice
+        options:
+          - so_only
+          - full_apk
       blobs_url:
-        description: "Private URL/archive containing required repack.py inputs (optional if pre-staged)"
+        description: "Private URL to zip of external repack.py files (required only for full_apk mode)"
         required: false
         default: ""
 
@@ -18,25 +26,18 @@ jobs:
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
+          accept-android-sdk-licenses: true
           packages: |
             ndk;27.2.12479018
             build-tools;35.0.0
 
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y curl unzip python3 openjdk-17-jdk-headless
-
-      - name: Generate one-time signing keystore
+      - name: Install system dependencies
         run: |
-          keytool -genkeypair -v \
-            -keystore temp-release.jks \
-            -storetype JKS \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -alias pavlovkey \
-            -storepass buildpass123 \
-            -keypass buildpass123 \
-            -dname "CN=PavlovFrame, OU=Dev, O=Local, L=Local, S=Local, C=US"
+          sudo apt-get update
+          sudo apt-get install -y curl unzip python3 openjdk-17-jdk-headless
 
-      - name: Fetch external repack.py blobs (if provided)
+      - name: Fetch external repack.py blobs (full_apk mode only)
+        if: ${{ inputs.build_mode == 'full_apk' }}
         env:
           BLOBS_URL: ${{ inputs.blobs_url }}
           BLOBS_TOKEN: ${{ secrets.BLOBS_TOKEN }}
@@ -50,21 +51,11 @@ jobs:
             unzip -o blobs.zip -d .
           fi
           for f in Pavlov-Shim-signed.apk libEOSDK.so libsteam_ap2.so AndroidManifest.xml UECommandLine.txt classes_patched.dex miniout/classes.dex; do
-            test -f "$f" || { echo "Missing required external blob: $f"; exit 1; }
+            test -f "$f" || { echo "Missing required external blob for full_apk: $f"; exit 1; }
           done
 
-      - name: Adapt build.sh for Linux runner and build
-        env:
-          SKIP_INSTALL: "1"
-          KEYSTORE: temp-release.jks
-          KS_PASS: buildpass123
-          KS_ALIAS: pavlovkey
-          PAVLOV_SRC_APK: Pavlov-Shim-signed.apk
+      - name: Patch build.sh for Linux runner
         run: |
-          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
-          NDK_HOST="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          BT_DIR="$ANDROID_HOME/build-tools/35.0.0"
-
           sed -i \
             -e "s|windows-x86_64|linux-x86_64|g" \
             -e "s|aarch64-linux-android29-clang++.cmd|aarch64-linux-android29-clang++|g" \
@@ -74,20 +65,57 @@ jobs:
             -e "s|apksigner.bat|apksigner|g" \
             -e "s|python repack.py|python3 repack.py|g" \
             build.sh
-
           chmod +x build.sh
-          export PATH="$NDK_HOST:$BT_DIR:$PATH"
+
+      - name: Compile native libraries (so_only mode)
+        if: ${{ inputs.build_mode == 'so_only' }}
+        run: |
+          export NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          export BUILDTOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$BUILDTOOLS:$PATH"
+          # Run build.sh up to repack.py so libopus.a, libpavchams.so (and libsteam_api.so if libsteam_ap2.so exists) compile cleanly
+          sed -i '/repack.py/,$d' build.sh
+          ./build.sh
+          ls -lh *.so
+
+      - name: Generate temporary keystore, compile, repack, align, and sign (full_apk mode)
+        if: ${{ inputs.build_mode == 'full_apk' }}
+        env:
+          SKIP_INSTALL: "1"
+          KEYSTORE: temp-release.jks
+          KS_PASS: buildpass123
+          KS_ALIAS: pavlovkey
+          PAVLOV_SRC_APK: Pavlov-Shim-signed.apk
+        run: |
+          keytool -genkeypair -v \
+            -keystore temp-release.jks \
+            -storetype JKS \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias pavlovkey \
+            -storepass buildpass123 \
+            -keypass buildpass123 \
+            -dname "CN=PavlovFrame, OU=Dev, O=Local, L=Local, S=Local, C=US"
+
+          export NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          export BUILDTOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$BUILDTOOLS:$PATH"
           ./build.sh
 
-      - name: Verify alignment and signature
-        run: |
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -p 4 Pavlov-EOS-aligned.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify Pavlov-EOS-signed.apk
+          "$BUILDTOOLS/zipalign" -c -p 4 Pavlov-EOS-aligned.apk
+          "$BUILDTOOLS/apksigner" verify Pavlov-EOS-signed.apk
 
-      - name: Upload APK and generated keystore
+      - name: Upload compiled .so libraries (so_only mode)
+        if: ${{ inputs.build_mode == 'so_only' }}
         uses: actions/upload-artifact@v4
         with:
-          name: pavlov-frame-fork-build
+          name: pavlov-frame-so-libs
+          path: "*.so"
+
+      - name: Upload signed APK and keystore (full_apk mode)
+        if: ${{ inputs.build_mode == 'full_apk' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pavlov-frame-signed-apk
           path: |
             Pavlov-EOS-signed.apk
             temp-release.jks
