@@ -27,9 +27,7 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
-          packages: |
-            ndk;27.2.12479018
-            build-tools;35.0.0
+          packages: ndk;27.2.12479018, build-tools;35.0.0
 
       - name: Install system dependencies
         run: |
