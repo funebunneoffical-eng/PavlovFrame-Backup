@@ -15,6 +15,10 @@ on:
         description: "Private URL to zip of external repack.py files (required only for full_apk mode)"
         required: false
         default: ""
+      blobs_dir:
+        description: "Optional runner directory containing the external repack.py files"
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -27,30 +31,71 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
-          packages: ndk;27.2.12479018, build-tools;35.0.0
+          packages: ndk;27.2.12479018 build-tools;35.0.0
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y curl unzip python3 openjdk-17-jdk-headless
 
-      - name: Fetch external repack.py blobs (full_apk mode only)
+      - name: Stage and validate external repack.py inputs (full_apk mode only)
         if: ${{ inputs.build_mode == 'full_apk' }}
         env:
           BLOBS_URL: ${{ inputs.blobs_url }}
+          BLOBS_DIR: ${{ inputs.blobs_dir }}
           BLOBS_TOKEN: ${{ secrets.BLOBS_TOKEN }}
         run: |
-          if [ -n "$BLOBS_URL" ]; then
-            if [ -n "$BLOBS_TOKEN" ]; then
-              curl -fsSL -H "Authorization: Bearer $BLOBS_TOKEN" "$BLOBS_URL" -o blobs.zip
-            else
-              curl -fsSL "$BLOBS_URL" -o blobs.zip
-            fi
-            unzip -o blobs.zip -d .
+          set -euo pipefail
+          if [ -n "$BLOBS_URL" ] && [ -n "$BLOBS_DIR" ]; then
+            echo "Set either blobs_url or blobs_dir, not both." >&2
+            exit 1
           fi
-          for f in Pavlov-Shim-signed.apk libEOSDK.so libsteam_ap2.so AndroidManifest.xml UECommandLine.txt classes_patched.dex miniout/classes.dex; do
-            test -f "$f" || { echo "Missing required external blob for full_apk: $f"; exit 1; }
+
+          required_inputs=(
+            "Pavlov-Shim-signed.apk"
+            "libEOSDK.so"
+            "libsteam_ap2.so"
+            "AndroidManifest.xml"
+            "UECommandLine.txt"
+            "classes_patched.dex"
+            "miniout/classes.dex"
+          )
+
+          if [ -n "$BLOBS_URL" ]; then
+            archive="$RUNNER_TEMP/pavlov-blobs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zip"
+            trap 'rm -f "$archive"' EXIT
+            if [ -n "$BLOBS_TOKEN" ]; then
+              curl -fsSL -H "Authorization: Bearer $BLOBS_TOKEN" "$BLOBS_URL" -o "$archive"
+            else
+              curl -fsSL "$BLOBS_URL" -o "$archive"
+            fi
+            unzip -o "$archive" -d "$GITHUB_WORKSPACE"
+            rm -f "$archive"
+            trap - EXIT
+          elif [ -n "$BLOBS_DIR" ]; then
+            if [ ! -d "$BLOBS_DIR" ]; then
+              echo "External input directory does not exist: $BLOBS_DIR" >&2
+              exit 1
+            fi
+            for f in "${required_inputs[@]}"; do
+              if [ -f "$BLOBS_DIR/$f" ]; then
+                mkdir -p "$(dirname "$GITHUB_WORKSPACE/$f")"
+                cp "$BLOBS_DIR/$f" "$GITHUB_WORKSPACE/$f"
+              fi
+            done
+          fi
+
+          missing=()
+          for f in "${required_inputs[@]}"; do
+            if [ ! -f "$GITHUB_WORKSPACE/$f" ]; then
+              missing+=("$f")
+            fi
           done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            printf 'Missing required external inputs for full_apk:\n' >&2
+            printf '  - %s\n' "${missing[@]}" >&2
+            exit 1
+          fi
 
       - name: Patch build.sh for Linux runner
         run: |
@@ -80,26 +125,68 @@ jobs:
         if: ${{ inputs.build_mode == 'full_apk' }}
         env:
           SKIP_INSTALL: "1"
-          KEYSTORE: temp-release.jks
-          KS_PASS: buildpass123
-          KS_ALIAS: pavlovkey
+          KEYSTORE_PATH: ${{ vars.KEYSTORE_PATH || secrets.KEYSTORE_PATH }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KS_PASS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+          KS_ALIAS: ${{ secrets.KS_ALIAS }}
           PAVLOV_SRC_APK: Pavlov-Shim-signed.apk
         run: |
-          keytool -genkeypair -v \
-            -keystore temp-release.jks \
-            -storetype JKS \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -alias pavlovkey \
-            -storepass buildpass123 \
-            -keypass buildpass123 \
-            -dname "CN=PavlovFrame, OU=Dev, O=Local, L=Local, S=Local, C=US"
+          set -euo pipefail
+          temporary_keystore=0
+          KEYSTORE=""
+          trap 'if [ "$temporary_keystore" -eq 1 ]; then rm -f "$KEYSTORE"; fi' EXIT
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PATH" ]; then
+            echo "Set either KEYSTORE_BASE64 or KEYSTORE_PATH, not both." >&2
+            exit 1
+          elif [ -n "$KEYSTORE_BASE64" ]; then
+            KEYSTORE="$RUNNER_TEMP/provided-release.jks"
+            temporary_keystore=1
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          elif [ -n "$KEYSTORE_PATH" ]; then
+            KEYSTORE="$KEYSTORE_PATH"
+          else
+            KEYSTORE="$GITHUB_WORKSPACE/temp-release.jks"
+            temporary_keystore=1
+            KS_PASS="${KS_PASS:-$(openssl rand -hex 24)}"
+            KS_ALIAS="${KS_ALIAS:-pavlovkey}"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -storetype JKS \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias "$KS_ALIAS" \
+              -storepass "$KS_PASS" \
+              -keypass "${KEY_PASS:-$KS_PASS}" \
+              -dname "CN=PavlovFrame, OU=CI, O=Local, L=Local, S=Local, C=US"
+          fi
+
+          if [ ! -f "$KEYSTORE" ]; then
+            echo "Configured keystore does not exist: $KEYSTORE" >&2
+            exit 1
+          fi
+          if [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ]; then
+            echo "Set KS_PASS and KS_ALIAS secrets when using a provided keystore." >&2
+            exit 1
+          fi
+          KEY_PASS="${KEY_PASS:-$KS_PASS}"
 
           export NDK="$ANDROID_HOME/ndk/27.2.12479018"
           export BUILDTOOLS="$ANDROID_HOME/build-tools/35.0.0"
           export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$BUILDTOOLS:$PATH"
+          export KEYSTORE KS_PASS KEY_PASS KS_ALIAS
+          sed -i '/echo "\[3\/5\] zipalign + sign"/,$d' build.sh
           ./build.sh
 
-          "$BUILDTOOLS/zipalign" -c -p 4 Pavlov-EOS-aligned.apk
+          "$BUILDTOOLS/zipalign" -f -p 4 Pavlov-EOS-unsigned.apk Pavlov-EOS-aligned.apk
+          "$BUILDTOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --ks-key-alias "$KS_ALIAS" \
+            --out Pavlov-EOS-signed.apk \
+            Pavlov-EOS-aligned.apk
+          "$BUILDTOOLS/zipalign" -c -p 4 Pavlov-EOS-signed.apk
           "$BUILDTOOLS/apksigner" verify Pavlov-EOS-signed.apk
 
       - name: Upload compiled .so libraries (so_only mode)
@@ -109,11 +196,9 @@ jobs:
           name: pavlov-frame-so-libs
           path: "*.so"
 
-      - name: Upload signed APK and keystore (full_apk mode)
+      - name: Upload signed APK (full_apk mode)
         if: ${{ inputs.build_mode == 'full_apk' }}
         uses: actions/upload-artifact@v4
         with:
           name: pavlov-frame-signed-apk
-          path: |
-            Pavlov-EOS-signed.apk
-            temp-release.jks
+          path: Pavlov-EOS-signed.apk

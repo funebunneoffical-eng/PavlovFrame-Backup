@@ -4,12 +4,32 @@
 #   - add     lib/arm64-v8a/libEOSDK.so   (the genuine SDK, renamed, soname-patched)
 #   - drop the old v1 META-INF signature so apksigner can re-sign cleanly
 # Output: Pavlov-EOS-unsigned.apk  (then: zipalign -> apksigner)
-import zipfile, os
+import os
+import sys
+import zipfile
+from pathlib import Path
 
-B   = os.path.dirname(os.path.abspath(__file__)) + "/"
+BASE = Path(__file__).resolve().parent
+B = str(BASE) + "/"
 # base APK to repack. Bring your own dump; override the location via env if it's not next to this script.
-src = os.environ.get("PAVLOV_SRC_APK", B + "Pavlov-Shim-signed.apk")
+src = Path(os.environ.get("PAVLOV_SRC_APK", str(BASE / "Pavlov-Shim-signed.apk")))
 out = B + "Pavlov-EOS-unsigned.apk"
+
+required_inputs = (
+    src,
+    BASE / "libEOSDK.so",
+    BASE / "libsteam_ap2.so",
+    BASE / "AndroidManifest.xml",
+    BASE / "UECommandLine.txt",
+    BASE / "classes_patched.dex",
+    BASE / "miniout/classes.dex",
+)
+missing_inputs = [str(path) for path in required_inputs if not path.is_file()]
+if missing_inputs:
+    print("Missing required inputs for repack.py:", file=sys.stderr)
+    for path in missing_inputs:
+        print(f"  - {path}", file=sys.stderr)
+    raise SystemExit(1)
 
 wrap_b = open(B + "libEOSSDK.so", "rb").read()   # -> lib/arm64-v8a/libEOSSDK.so
 real_b = open(B + "libEOSDK.so",  "rb").read()   # -> lib/arm64-v8a/libEOSDK.so
