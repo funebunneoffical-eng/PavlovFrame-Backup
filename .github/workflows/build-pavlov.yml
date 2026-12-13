@@ -1,0 +1,91 @@
+name: Build Pavlov Frame APK (Fork)
+
+on:
+  workflow_dispatch:
+    inputs:
+      blobs_url:
+        description: "Private URL/archive containing required repack.py inputs (optional if pre-staged)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          ndk-version: "27.2.12479018"
+          build-tools-version: "35.0.0"
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y curl unzip python3 openjdk-17-jdk-headless
+
+      - name: Generate one-time signing keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore temp-release.jks \
+            -storetype JKS \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias pavlovkey \
+            -storepass buildpass123 \
+            -keypass buildpass123 \
+            -dname "CN=PavlovFrame, OU=Dev, O=Local, L=Local, S=Local, C=US"
+
+      - name: Fetch external repack.py blobs (if provided)
+        env:
+          BLOBS_URL: ${{ inputs.blobs_url }}
+          BLOBS_TOKEN: ${{ secrets.BLOBS_TOKEN }}
+        run: |
+          if [ -n "$BLOBS_URL" ]; then
+            if [ -n "$BLOBS_TOKEN" ]; then
+              curl -fsSL -H "Authorization: Bearer $BLOBS_TOKEN" "$BLOBS_URL" -o blobs.zip
+            else
+              curl -fsSL "$BLOBS_URL" -o blobs.zip
+            fi
+            unzip -o blobs.zip -d .
+          fi
+          for f in Pavlov-Shim-signed.apk libEOSDK.so libsteam_ap2.so AndroidManifest.xml UECommandLine.txt classes_patched.dex miniout/classes.dex; do
+            test -f "$f" || { echo "Missing required external blob: $f"; exit 1; }
+          done
+
+      - name: Adapt build.sh for Linux runner and build
+        env:
+          SKIP_INSTALL: "1"
+          KEYSTORE: temp-release.jks
+          KS_PASS: buildpass123
+          KS_ALIAS: pavlovkey
+          PAVLOV_SRC_APK: Pavlov-Shim-signed.apk
+        run: |
+          NDK_HOST="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          BT_DIR="$ANDROID_HOME/build-tools/35.0.0"
+
+          sed -i \
+            -e "s|windows-x86_64|linux-x86_64|g" \
+            -e "s|aarch64-linux-android29-clang++.cmd|aarch64-linux-android29-clang++|g" \
+            -e "s|aarch64-linux-android29-clang.cmd|aarch64-linux-android29-clang|g" \
+            -e "s|llvm-ar.exe|llvm-ar|g" \
+            -e "s|zipalign.exe|zipalign|g" \
+            -e "s|apksigner.bat|apksigner|g" \
+            -e "s|python repack.py|python3 repack.py|g" \
+            build.sh
+
+          chmod +x build.sh
+          export PATH="$NDK_HOST:$BT_DIR:$PATH"
+          ./build.sh
+
+      - name: Verify alignment and signature
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -p 4 Pavlov-EOS-aligned.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify Pavlov-EOS-signed.apk
+
+      - name: Upload APK and generated keystore
+        uses: actions/upload-artifact@v4
+        with:
+          name: pavlov-frame-fork-build
+          path: |
+            Pavlov-EOS-signed.apk
+            temp-release.jks
