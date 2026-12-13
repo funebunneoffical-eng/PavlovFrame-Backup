@@ -18,8 +18,9 @@ jobs:
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          ndk-version: "27.2.12479018"
-          build-tools-version: "35.0.0"
+          packages: |
+            ndk;27.2.12479018
+            build-tools;35.0.0
 
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y curl unzip python3 openjdk-17-jdk-headless
@@ -60,6 +61,7 @@ jobs:
           KS_ALIAS: pavlovkey
           PAVLOV_SRC_APK: Pavlov-Shim-signed.apk
         run: |
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
           NDK_HOST="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
           BT_DIR="$ANDROID_HOME/build-tools/35.0.0"
 
